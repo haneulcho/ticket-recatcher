@@ -2,7 +2,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const REQUEST_BASE_DELAY_MS = 300;
 const REQUEST_JITTER_MS = 1500;
-const BLOCK_CACHE_TTL_MS = 3 * 60 * 1000;
 
 let lastRequestTime = 0;
 let requestQueue = Promise.resolve();
@@ -11,8 +10,6 @@ let currentAbortController = null;
 let currentRunToken = 0;
 let pendingRestartTimerId = null;
 
-const blockCacheStore = new Map();
-const completedBlockStore = new Map();
 const CANCELLATION_CODE = 'CANCELLED';
 
 let autoSeatSelectionEnabled = false;
@@ -91,9 +88,23 @@ const triggerSeatSpanOnclick = (seatSpan) => {
   return false;
 };
 
-async function attemptAutoSeatSelection(block) {
+const getPrimarySeatEntry = (seatEntry) => {
+  if (!seatEntry || seatEntry.remainCnt <= 0) return null;
+  const seatGrade = (seatEntry.seatGrade || '').trim();
+  const seatGradeName = (seatEntry.seatGradeName || seatGrade || '').trim();
+  const block = (seatEntry.block || '').trim();
+
+  if (!seatGrade || !block) return null;
+
+  return { seatGrade, seatGradeName, block };
+};
+
+async function attemptAutoSeatSelection(seatEntry) {
   if (!autoSeatSelectionEnabled) return false;
   if (autoSeatSelectionCompleted) return true;
+
+  const normalizedSeatEntry = getPrimarySeatEntry(seatEntry);
+  if (!normalizedSeatEntry) return false;
 
   if (autoSeatSelectionInProgress) {
     console.log('[자동선택] 자동 좌석 선택이 이미 진행 중입니다.');
@@ -114,10 +125,11 @@ async function attemptAutoSeatSelection(block) {
   autoSeatSelectionInProgress = true;
 
   try {
-    console.log(`[자동선택] fnBlockSeatUpdate 호출을 시도합니다.`);
-    bookSeatWindow.fnBlockSeatUpdate('', '', block);
+    const { seatGrade, seatGradeName, block } = normalizedSeatEntry;
+    console.log(`[자동선택] fnBlockSeatUpdate(${seatGrade}, ${seatGradeName}, ${block}) 호출을 시도합니다.`);
+    bookSeatWindow.fnBlockSeatUpdate(seatGrade, seatGradeName, block);
 
-    await sleep(1000);
+    await sleep(2000);
 
     const bookSeatDocument = getDocumentSafely(bookSeatWindow);
     if (!bookSeatDocument) {
@@ -207,40 +219,6 @@ const queueFetch = (task) => {
   return queued;
 };
 
-const getCompletionEntry = (scopeKey) => {
-  const now = Date.now();
-  let entry = completedBlockStore.get(scopeKey);
-  if (entry && now - entry.timestamp > BLOCK_CACHE_TTL_MS) {
-    completedBlockStore.delete(scopeKey);
-    entry = undefined;
-  }
-  if (!entry) {
-    entry = { blocks: new Set(), timestamp: now };
-    completedBlockStore.set(scopeKey, entry);
-  }
-  return entry;
-};
-
-const getCacheEntry = (cacheKey) => {
-  const entry = blockCacheStore.get(cacheKey);
-  if (!entry) return null;
-
-  if (entry.seats && Date.now() - entry.timestamp > BLOCK_CACHE_TTL_MS) {
-    blockCacheStore.delete(cacheKey);
-    return null;
-  }
-
-  return entry;
-};
-
-const setCachePromise = (cacheKey, promise) => {
-  blockCacheStore.set(cacheKey, { promise, timestamp: Date.now() });
-};
-
-const setCacheResult = (cacheKey, seats) => {
-  blockCacheStore.set(cacheKey, { seats, timestamp: Date.now() });
-};
-
 async function fetchText(url, options = {}) {
   ensureNotCancelled();
   const mergedOptions = { ...options };
@@ -299,8 +277,8 @@ async function 시작() {
   clearPendingRestart();
 
   const formatSeatDay = (playSeq) => {
-    if (playSeq === '001') return '금요일';
-    if (playSeq === '002') return '토요일';
+    if (playSeq === '001') return '1회차';
+    if (playSeq === '002') return '2회차';
     return playSeq || '알 수 없는 회차';
   };
 
@@ -357,29 +335,24 @@ async function 시작() {
     });
 
     for (const table of tables) {
-      if (autoSeatSelectionCompleted) {
-        break;
-      }
+      if (autoSeatSelectionCompleted) break;
       ensureNotCancelled();
-      if (autoSeatSelectionCompleted) {
-        break;
-      }
+
       const goodsCode = getTextContent(table, 'GoodsCode');
       const placeCode = getTextContent(table, 'PlaceCode');
       const playSeq = getTextContent(table, 'PlaySeq');
-      const seatGrade = getTextContent(table, 'SeatGrade');
-      const seatGradeName = getTextContent(table, 'SeatGradeName');
-      const block = getTextContent(table, 'SelfDefineBlock');
+      const seatGrade = getTextContent(table, 'SeatGrade').trim();
+      const seatGradeName = (
+        getTextContent(table, 'SeatGradeName') ||
+        getTextContent(table, 'SeatGradeNm') ||
+        getTextContent(table, 'SeatGradeNameKor') ||
+        ''
+      ).trim();
+      const block = getTextContent(table, 'SelfDefineBlock').trim();
 
-      const completionKey = `${goodsCode}_${placeCode}_${playSeq}`;
-      const completionEntry = getCompletionEntry(completionKey);
-      const completedBlocks = completionEntry.blocks;
-
-      if (!goodsCode || !placeCode || !playSeq || !block) {
+      if (!goodsCode || !placeCode || !playSeq || !block || !seatGrade) {
         continue;
       }
-
-      const cacheKey = `${goodsCode}_${placeCode}_${playSeq}_${seatGrade}_${block}`;
 
       const params = new URLSearchParams({
         GoodsCode: goodsCode,
@@ -400,64 +373,9 @@ async function 시작() {
 
       const blockUrl = `https://poticket.interpark.com/Book/BookSeatDetail.asp?${params.toString()}`;
 
-      let cacheEntry = getCacheEntry(cacheKey);
-      const hasValidCache = Boolean(cacheEntry?.seats);
-      const shouldSkipFetch = hasValidCache && completedBlocks.has(cacheKey);
       let seats;
-
       try {
-        if (shouldSkipFetch) {
-          seats = cacheEntry.seats;
-        } else {
-          if (!cacheEntry) {
-            const fetchPromise = fetchSeatsByBlock(blockUrl, { block, playSeq })
-              .then((data) => {
-                setCacheResult(cacheKey, data);
-                return data;
-              })
-              .catch((error) => {
-                blockCacheStore.delete(cacheKey);
-                throw error;
-              });
-
-            setCachePromise(cacheKey, fetchPromise);
-            cacheEntry = getCacheEntry(cacheKey) ?? { promise: fetchPromise };
-          }
-
-          if (cacheEntry.seats) {
-            seats = cacheEntry.seats;
-          } else {
-            seats = await cacheEntry.promise;
-            setCacheResult(cacheKey, seats);
-          }
-        }
-
-        if (seats) {
-          ensureNotCancelled();
-          completedBlocks.add(cacheKey);
-          if (!shouldSkipFetch) {
-            completionEntry.timestamp = Date.now();
-          }
-
-          const seatEntry = {
-            playSeq,
-            block,
-            seatGrade,
-            seatGradeName,
-            remainCnt: seats.length,
-            seats,
-          };
-          availableSeats.push(seatEntry);
-
-          if (seatEntry.remainCnt > 0) {
-            logSeatEntry(seatEntry);
-            const autoSelected = await attemptAutoSeatSelection(block);
-            ensureNotCancelled();
-            if (autoSelected) {
-              return availableSeats;
-            }
-          }
-        }
+        seats = await fetchSeatsByBlock(blockUrl, { block, playSeq });
       } catch (error) {
         if (error?.code === CANCELLATION_CODE) {
           throw error;
@@ -467,7 +385,7 @@ async function 시작() {
           const currentBlock = error.block || block || '알 수 없는 구역';
 
           console.log(
-            `⚠️ 캡차 감지: ${currentBlock} 구역 조회 중 중단되었습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [시작();]를 다시 호출해 주세요.`
+            `⚠️ 캡차 감지: ${currentBlock} 구역 조회 중 중단되었습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [시작();]을 다시 호출해 주세요.`
           );
 
           if (lastCompletedSeat) {
@@ -482,6 +400,29 @@ async function 시작() {
         }
 
         throw error;
+      }
+
+      if (!Array.isArray(seats)) {
+        continue;
+      }
+
+      const seatEntry = {
+        playSeq,
+        block,
+        seatGrade,
+        seatGradeName,
+        remainCnt: seats.length,
+        seats,
+      };
+      availableSeats.push(seatEntry);
+
+      if (seatEntry.remainCnt > 0) {
+        logSeatEntry(seatEntry);
+        const autoSelected = await attemptAutoSeatSelection(seatEntry);
+        ensureNotCancelled();
+        if (autoSelected) {
+          return availableSeats;
+        }
       }
     }
 
@@ -540,8 +481,6 @@ async function 시작() {
     const hasRemaining = seats.some(({ remainCnt }) => remainCnt > 0);
     if (!hasRemaining) {
       console.log('남은 좌석이 없어요.');
-      blockCacheStore.clear();
-      completedBlockStore.clear();
 
       console.log('3초 후 다시 조회를 시도합니다.');
       clearPendingRestart();
