@@ -479,19 +479,21 @@ async function 시작() {
     });
 
     const hasRemaining = seats.some(({ remainCnt }) => remainCnt > 0);
+    clearPendingRestart();
+
     if (!hasRemaining) {
       console.log('남은 좌석이 없어요.');
-
+    } else {
+      console.log('남은 좌석을 모두 살펴봤어요.');
+    }
+    if (!autoSeatSelectionEnabled) {
       console.log('3초 후 다시 조회를 시도합니다.');
-      clearPendingRestart();
       pendingRestartTimerId = setTimeout(() => {
         pendingRestartTimerId = null;
         if (!cancelRequested && !currentAbortController) {
           시작();
         }
       }, 3000);
-    } else {
-      console.log('남은 좌석을 모두 살펴봤어요.');
     }
   } catch (error) {
     if (error?.code === 'CAPTCHA') {
