@@ -1,17 +1,30 @@
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const REQUEST_BASE_DELAY_MS = 1000;
-const REQUEST_JITTER_MS = 300;
+const REQUEST_BASE_DELAY_MS = 300;
+const REQUEST_JITTER_MS = 1500;
 const BLOCK_CACHE_TTL_MS = 3 * 60 * 1000;
 
 let lastRequestTime = 0;
 let requestQueue = Promise.resolve();
+let cancelRequested = false;
+let currentAbortController = null;
+let currentRunToken = 0;
 
 const blockCacheStore = new Map();
 const completedBlockStore = new Map();
+const CANCELLATION_CODE = 'CANCELLED';
+
+const ensureNotCancelled = () => {
+  if (cancelRequested) {
+    const error = new Error('사용자가 조회를 취소했습니다.');
+    error.code = CANCELLATION_CODE;
+    throw error;
+  }
+};
 
 const queueFetch = (task) => {
   const run = async () => {
+    ensureNotCancelled();
     const now = Date.now();
     const elapsed = now - lastRequestTime;
     const baseDelay = Math.max(0, REQUEST_BASE_DELAY_MS - elapsed);
@@ -20,9 +33,11 @@ const queueFetch = (task) => {
 
     if (waitMs > 0) {
       await sleep(waitMs);
+      ensureNotCancelled();
     }
 
     lastRequestTime = Date.now();
+    ensureNotCancelled();
     return task();
   };
 
@@ -66,8 +81,30 @@ const setCacheResult = (cacheKey, seats) => {
 };
 
 async function fetchText(url, options = {}) {
-  const res = await queueFetch(() => fetch(url, options));
+  ensureNotCancelled();
+  const mergedOptions = { ...options };
+  if (!mergedOptions.signal && currentAbortController) {
+    mergedOptions.signal = currentAbortController.signal;
+  }
+
+  let res;
+  try {
+    res = await queueFetch(() => fetch(url, mergedOptions));
+  } catch (err) {
+    if (err?.code === CANCELLATION_CODE) {
+      throw err;
+    }
+    if (cancelRequested || err?.name === 'AbortError') {
+      const cancelError = new Error('사용자가 조회를 취소했습니다.');
+      cancelError.code = CANCELLATION_CODE;
+      throw cancelError;
+    }
+    throw err;
+  }
+
   if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`);
+
+  ensureNotCancelled();
 
   const buf = await res.arrayBuffer();
 
@@ -96,7 +133,7 @@ async function fetchText(url, options = {}) {
   return text;
 }
 
-async function 잔여석정보가져오기() {
+async function 시작() {
   const CAPTCHA_SIGNATURE = "parent.CaptchaOpen('S','seat')";
 
   const formatSeatDay = (playSeq) => {
@@ -115,6 +152,7 @@ async function 잔여석정보가져오기() {
   };
 
   const fetchSeatsByBlock = async (blockUrl, meta = {}) => {
+    ensureNotCancelled();
     const htmlText = await fetchText(blockUrl, {
       headers: {
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -122,6 +160,8 @@ async function 잔여석정보가져오기() {
       },
       credentials: 'include',
     });
+
+    ensureNotCancelled();
 
     if (htmlText.includes(CAPTCHA_SIGNATURE)) {
       const error = new Error('캡차가 감지되었습니다.');
@@ -138,13 +178,21 @@ async function 잔여석정보가져오기() {
     return seats;
   };
 
+  const getTextContent = (table, selector) => table.querySelector(selector)?.textContent ?? '';
+
   const getFilteredSeats = async (xml, context = {}) => {
     const { tmgsOrNot = '', sessionId = '' } = context;
-    const tables = [...xml.querySelectorAll('Table')];
-    const getTextContent = (table, selector) => table.querySelector(selector)?.textContent ?? '';
     const availableSeats = [];
 
+    // 취소표는 안 좋은 좌석에서부터 나온다는 가정 하에, 역순으로 조회
+    const tables = [...xml.querySelectorAll('Table')].sort((a, b) => {
+      const aBlock = getTextContent(a, 'SelfDefineBlock').trim();
+      const bBlock = getTextContent(b, 'SelfDefineBlock').trim();
+      return bBlock - aBlock;
+    });
+
     for (const table of tables) {
+      ensureNotCancelled();
       const goodsCode = getTextContent(table, 'GoodsCode');
       const placeCode = getTextContent(table, 'PlaceCode');
       const playSeq = getTextContent(table, 'PlaySeq');
@@ -213,6 +261,7 @@ async function 잔여석정보가져오기() {
         }
 
         if (seats) {
+          ensureNotCancelled();
           completedBlocks.add(cacheKey);
           if (!shouldSkipFetch) {
             completionEntry.timestamp = Date.now();
@@ -226,12 +275,15 @@ async function 잔여석정보가져오기() {
           }
         }
       } catch (error) {
+        if (error?.code === CANCELLATION_CODE) {
+          throw error;
+        }
         if (error?.code === 'CAPTCHA') {
           const lastCompletedSeat = availableSeats[availableSeats.length - 1];
           const currentBlock = error.block || block || '알 수 없는 구역';
 
           console.log(
-            `⚠️ 캡차 감지: ${currentBlock} 구역 조회 중 중단되었습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [잔여석정보가져오기();]를 다시 실행해 주세요.`
+            `⚠️ 캡차 감지: ${currentBlock} 구역 조회 중 중단되었습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [시작();]를 다시 호출해 주세요.`
           );
 
           if (lastCompletedSeat) {
@@ -259,6 +311,7 @@ async function 잔여석정보가져오기() {
     playSeq = '001',
     sessionId,
   } = {}) => {
+    ensureNotCancelled();
     const url = `https://poticket.interpark.com/Book/Lib/BookInfoXml.asp?Flag=AllBlock&GoodsCode=${goodsCode}&PlaceCode=${placeCode}&Tiki=N&TmgsOrNot=${tmgsOrNot}&PlaySeq=${playSeq}&SessionId=${
       sessionId ?? ''
     }`;
@@ -268,13 +321,29 @@ async function 잔여석정보가져오기() {
       credentials: 'include',
     });
 
+    ensureNotCancelled();
+
     const xml = new DOMParser().parseFromString(xmlText, 'text/xml');
     return await getFilteredSeats(xml, { tmgsOrNot, sessionId });
   };
 
+  if (currentAbortController) {
+    if (cancelRequested) {
+      console.log('이전 좌석 조회 중단을 마무리하는 중입니다. 잠시 후 다시 시도해주세요.');
+    } else {
+      console.log('이미 좌석 조회가 진행 중입니다. 중단하려면 [중단();]을 호출하세요.');
+    }
+    return;
+  }
+
   const getInputValue = (selector) => document.querySelector(selector)?.value?.trim() || undefined;
 
+  let runToken;
   try {
+    runToken = ++currentRunToken;
+    cancelRequested = false;
+    currentAbortController = new AbortController();
+
     const seats = await checkSeats({
       goodsCode: getInputValue('#GoodsCode'),
       placeCode: getInputValue('#PlaceCode'),
@@ -286,6 +355,14 @@ async function 잔여석정보가져오기() {
     const hasRemaining = seats.some(({ remainCnt }) => remainCnt > 0);
     if (!hasRemaining) {
       console.log('남은 좌석이 없어요.');
+      blockCacheStore.clear();
+      completedBlockStore.clear();
+      console.log('3초 후 다시 조회를 시도합니다.');
+      setTimeout(() => {
+        if (!cancelRequested && !currentAbortController) {
+          시작();
+        }
+      }, 3000);
     }
   } catch (error) {
     if (error?.code === 'CAPTCHA') {
@@ -293,13 +370,39 @@ async function 잔여석정보가져오기() {
         logSeatEntry(error.lastCompletedSeat);
       }
       console.log(
-        '⚠️ 캡차 감지: 좌석 조회를 중단했습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [잔여석정보가져오기();]를 다시 실행해 주세요.'
+        '⚠️ 캡차 감지: 좌석 조회를 중단했습니다. 구역을 클릭하거나 새로고침하여 캡차를 통과하고 [시작();]을 다시 호출해 주세요.'
       );
       return;
-    } else {
-      console.error(`블록 좌석 조회 실패`, error);
+    }
+
+    if (error?.code === CANCELLATION_CODE) {
+      console.log('좌석 조회를 취소했습니다.');
+      return;
+    }
+
+    console.error('블록 좌석 조회 실패', error);
+  } finally {
+    if (runToken === currentRunToken) {
+      currentAbortController = null;
+      cancelRequested = false;
     }
   }
 }
 
-잔여석정보가져오기();
+function 중단() {
+  if (!currentAbortController) {
+    console.log('현재 진행 중인 좌석 조회가 없습니다.');
+    return;
+  }
+
+  if (cancelRequested) {
+    console.log('이미 좌석 조회 취소를 요청했습니다. 잠시만 기다려주세요.');
+    return;
+  }
+
+  cancelRequested = true;
+  currentAbortController.abort();
+  console.log('좌석 조회 중단을 요청했습니다. 잠시만 기다려주세요.');
+}
+
+시작();
