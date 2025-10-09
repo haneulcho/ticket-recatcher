@@ -1,0 +1,63 @@
+{
+  "manifest_version": 3,
+  "name": "Ticket Recatcher",
+  "description": "Interpark 예매 팝업에서 잔여 좌석을 자동으로 감지하고 알림과 사운드를 제공합니다.",
+  "version": "1.0.0",
+  "minimum_chrome_version": "114",
+  "icons": {
+    "128": "images/icon128.png"
+  },
+  "action": {
+    "default_title": "Ticket Recatcher",
+    "default_popup": "options.html"
+  },
+  "permissions": [
+    "notifications",
+    "storage",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "cookies"
+  ],
+  "host_permissions": [
+    "*://*/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "commands": {
+    "start-watching": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "좌석 조회 시작"
+    },
+    "stop-watching": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "좌석 조회 중단"
+    }
+  },
+  "content_scripts": [
+    {
+      "all_frames": true,
+      "matches": ["https://poticket.interpark.com/Book/BookMain.asp*"],
+      "js": ["content.js"],
+      "run_at": "document_end"
+    },
+    {
+      "all_frames": true,
+      "matches": ["https://poticket.interpark.com/Book/*"],
+      "js": ["inpage-bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  }
+}
